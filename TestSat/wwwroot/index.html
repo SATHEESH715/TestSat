@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vendor Risk Operations Console</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; max-width: 1100px; }
+        .row { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
+        .panel { border: 1px solid #ccc; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+        .timeline-item { border-left: 3px solid #666; padding-left: 8px; margin: 10px 0; }
+        .status-Success { color: #0a7d31; }
+        .status-Warning { color: #a56400; }
+        .status-Failed { color: #9b0000; }
+        textarea { width: 100%; min-height: 50px; }
+        button { padding: 6px 10px; }
+        #message { font-weight: bold; }
+    </style>
+</head>
+<body>
+    <h1>Multi-Agent Vendor Risk Operations Console</h1>
+
+    <div class="panel">
+        <div class="row">
+            <label for="vendorSelect">Vendor:</label>
+            <select id="vendorSelect"></select>
+            <button id="runBtn">Run Workflow</button>
+        </div>
+        <div id="message"></div>
+    </div>
+
+    <div class="panel">
+        <h2>Final Recommendation</h2>
+        <div id="riskSummary">No workflow executed yet.</div>
+    </div>
+
+    <div class="panel">
+        <h2>Agent Timeline / Audit Trace</h2>
+        <div id="timeline"></div>
+    </div>
+
+    <div class="panel">
+        <h2>Action Plan (Editable)</h2>
+        <div id="actions"></div>
+    </div>
+
+    <div class="panel">
+        <h2>Human Approval</h2>
+        <div class="row">
+            <label for="reviewer">Reviewer:</label>
+            <input id="reviewer" value="risk.reviewer@demo.local" />
+            <label for="decision">Decision:</label>
+            <select id="decision">
+                <option value="Approved">Approve</option>
+                <option value="Rejected">Reject</option>
+            </select>
+            <button id="submitApprovalBtn">Submit</button>
+        </div>
+        <textarea id="notes" placeholder="Reviewer notes"></textarea>
+        <div id="savedDecision"></div>
+    </div>
+
+    <script>
+        let currentWorkflowId = null;
+        let currentActionPlan = [];
+
+        async function loadVendors() {
+            const res = await fetch('/api/vendors');
+            const vendors = await res.json();
+            const select = document.getElementById('vendorSelect');
+            select.innerHTML = vendors.map(v => `<option value="${v.id}">${v.name} (${v.industry})</option>`).join('');
+        }
+
+        function renderWorkflow(state) {
+            const risk = state.riskAssessment;
+            document.getElementById('riskSummary').innerHTML = risk
+                ? `<div><strong>Risk:</strong> ${risk.level} | <strong>Score:</strong> ${risk.score}</div>
+                   <div><strong>Reasoning:</strong> ${risk.reasoning}</div>
+                   <div><strong>Supervisor:</strong> ${risk.supervisorAdjustedReason}</div>`
+                : 'No risk assessment available.';
+
+            const timeline = document.getElementById('timeline');
+            timeline.innerHTML = (state.trace || []).map(t => `
+                <div class="timeline-item">
+                    <div><strong>${t.agentName}</strong> - <span class="status-${t.status}">${t.status}</span></div>
+                    <div>Input: ${t.inputSummary}</div>
+                    <div>Output: ${t.outputSummary}</div>
+                    <div>Citations: ${(t.citations || []).map(c => `[${c.evidenceId}] ${c.snippet}`).join('<br/>') || 'None'}</div>
+                    <div>${t.error ? `Error: ${t.error}` : ''}</div>
+                    <small>${t.timestampUtc}</small>
+                </div>
+            `).join('');
+
+            currentActionPlan = state.actionPlan || [];
+            const actions = document.getElementById('actions');
+            actions.innerHTML = currentActionPlan.map((a, i) => `
+                <div class="panel">
+                    <div><strong>${a.title}</strong></div>
+                    <div>Owner: <input data-idx="${i}" data-field="owner" value="${a.owner}" /></div>
+                    <div>Priority: <input data-idx="${i}" data-field="priority" value="${a.priority}" /></div>
+                    <div>Reason:</div>
+                    <textarea data-idx="${i}" data-field="reason">${a.reason}</textarea>
+                </div>
+            `).join('');
+        }
+
+        function getEditedActions() {
+            return currentActionPlan.map((action, i) => {
+                const owner = document.querySelector(`[data-idx="${i}"][data-field="owner"]`)?.value || action.owner;
+                const priority = document.querySelector(`[data-idx="${i}"][data-field="priority"]`)?.value || action.priority;
+                const reason = document.querySelector(`[data-idx="${i}"][data-field="reason"]`)?.value || action.reason;
+                return { ...action, owner, priority, reason };
+            });
+        }
+
+        document.getElementById('runBtn').addEventListener('click', async () => {
+            const vendorId = document.getElementById('vendorSelect').value;
+            const message = document.getElementById('message');
+            message.textContent = 'Running workflow...';
+
+            const res = await fetch(`/api/vendors/${vendorId}/workflow/run`, { method: 'POST' });
+            const data = await res.json();
+            currentWorkflowId = data.workflowId;
+            renderWorkflow(data.state);
+            message.textContent = `Workflow ${currentWorkflowId} completed. Human approval required.`;
+            document.getElementById('savedDecision').innerHTML = '';
+        });
+
+        document.getElementById('submitApprovalBtn').addEventListener('click', async () => {
+            if (!currentWorkflowId) {
+                alert('Run a workflow first.');
+                return;
+            }
+
+            const decisionText = document.getElementById('decision').value;
+            const payload = {
+                decision: decisionText,
+                reviewer: document.getElementById('reviewer').value,
+                notes: document.getElementById('notes').value,
+                editedActionPlan: getEditedActions()
+            };
+
+            const res = await fetch(`/api/workflows/${currentWorkflowId}/approval`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const updated = await res.json();
+            renderWorkflow(updated);
+            document.getElementById('savedDecision').innerHTML = `<strong>Saved:</strong> ${updated.approvalDecision} by ${updated.reviewer}`;
+        });
+
+        loadVendors();
+    </script>
+</body>
+</html>
